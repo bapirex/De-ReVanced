@@ -13,6 +13,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Pair;
@@ -37,6 +38,8 @@ public class GmsCoreSupportPatch {
             = getGmsCoreVendorGroupId() + ".android.gms";
     private static final Uri GMS_CORE_PROVIDER
             = Uri.parse("content://" + getGmsCoreVendorGroupId() + ".android.gsf.gservices/prefix");
+    private static final Uri GMS_CORE_AUTH_PROVIDER
+            = Uri.parse("content://" + getGmsCoreVendorGroupId() + ".android.gms.auth.accounts");
     private static final String DONT_KILL_MY_APP_URL
             = "https://dontkillmyapp.com/";
     private static final Route DONT_KILL_MY_APP_MANUFACTURER_API
@@ -119,6 +122,50 @@ public class GmsCoreSupportPatch {
     }
 
     /**
+     * Injection point — called at the start of Photos' SyncDeviceAccounts foreground method.
+     *
+     * Returns true if MicroG's auth content provider is unreachable or unresponsive,
+     * which signals that MicroG was killed by Android and hasn't fully restarted yet.
+     * In that case the sync is skipped to prevent Photos from deleting accounts
+     * based on an empty device account list.
+     */
+    public static boolean shouldSkipDeviceAccountSync() {
+        try {
+            Context context = Utils.getContext();
+            if (context == null) {
+                Logger.printInfo(() -> "shouldSkipDeviceAccountSync: no context, skipping");
+                return true;
+            }
+
+            var client = context.getContentResolver()
+                    .acquireContentProviderClient(GMS_CORE_AUTH_PROVIDER);
+            if (client == null) {
+                Logger.printInfo(() -> "shouldSkipDeviceAccountSync: "
+                        + "MicroG auth provider unavailable, skipping to preserve accounts");
+                return true;
+            }
+
+            try {
+                Bundle result = client.call(
+                        "get_accounts", getGmsCoreVendorGroupId(), new Bundle());
+                if (result == null) {
+                    Logger.printInfo(() -> "shouldSkipDeviceAccountSync: "
+                            + "MicroG auth returned null, skipping to preserve accounts");
+                    return true;
+                }
+                // MicroG is alive and responding — allow sync to proceed normally.
+                return false;
+            } finally {
+                client.close();
+            }
+        } catch (Exception ex) {
+            Logger.printInfo(() -> "shouldSkipDeviceAccountSync: "
+                    + "exception querying MicroG, skipping: " + ex.getMessage());
+            return true;
+        }
+    }
+
+    /**
      * Injection point.
      */
     public static void checkGmsCore(Activity context) {
@@ -181,6 +228,23 @@ public class GmsCoreSupportPatch {
                 }
             } finally {
                 if (client != null) client.close();
+            }
+
+            // Pre-warm MicroG's auth content provider so that account queries
+            // from Photos' SyncDeviceAccountsTask (fired during onResume) return
+            // results immediately instead of empty during MicroG's startup window.
+            try {
+                var authClient = context.getContentResolver()
+                        .acquireContentProviderClient(GMS_CORE_AUTH_PROVIDER);
+                if (authClient != null) {
+                    try {
+                        authClient.call("get_accounts", getGmsCoreVendorGroupId(), new Bundle());
+                    } finally {
+                        authClient.close();
+                    }
+                }
+            } catch (Exception ex) {
+                Logger.printDebug(() -> "Failed to pre-warm MicroG auth provider: " + ex.getMessage());
             }
         } catch (Exception ex) {
             Logger.printException(() -> "checkGmsCore failure", ex);
